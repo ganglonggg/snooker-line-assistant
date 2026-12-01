@@ -36,6 +36,7 @@ class SnookerVision:
 
         # Filled mask of the playing surface from the last detect_main_view call
         self.table_mask = None
+        self.green_small = None
 
     def detect_main_view(self, frame):
         """
@@ -45,6 +46,7 @@ class SnookerVision:
         self.table_mask = None
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, self.green_lower, self.green_upper)
+        self.green_small = TableLock._small(mask)
 
         # Calculate percentage of green area. The table can be small when the capture
         # box covers a whole web page around the player, so the bar is fairly low.
@@ -52,28 +54,30 @@ class SnookerVision:
         if green_ratio < self.MIN_TABLE_AREA:
             return False, None
 
-        # Find contours of the green area
+        # The table is not always the biggest green thing in the picture (a green sponsor wall
+        # behind it can be just as big). Among the big green areas prefer the one that looks like
+        # a table: solid (a wall with lettering is full of holes) and clear of the frame edges.
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            return False, None
-
-        # Get the largest contour (likely the table)
-        table_contour = max(contours, key=cv2.contourArea)
-        if cv2.contourArea(table_contour) < frame.shape[0] * frame.shape[1] * self.MIN_TABLE_AREA:
-            return False, None
-
-        # Balls are holes in the green contour, so use the convex hull as the table area
-        hull = cv2.convexHull(table_contour)
-        self.table_mask = np.zeros(mask.shape, np.uint8)
-        cv2.drawContours(self.table_mask, [hull], -1, 255, -1)
-
-        quad = self.fit_quad(hull, frame.shape)
-        if quad is None:
-            return False, None
-        # The table area is the corner quadrilateral, which also covers a corner hidden by a player
-        self.table_mask = np.zeros(mask.shape, np.uint8)
-        cv2.fillPoly(self.table_mask, [quad], 255)
-        return True, quad
+        rows, cols = mask.shape
+        cands = []
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area < rows * cols * self.MIN_TABLE_AREA:
+                continue
+            hull = cv2.convexHull(c)  # balls are holes in the green contour, so use the hull
+            hull_area = cv2.contourArea(hull)
+            x, y, w, h = cv2.boundingRect(c)
+            at_edge = x <= 1 or y <= 1 or x + w >= cols - 1 or y + h >= rows - 1
+            cands.append((area * (area / hull_area if hull_area > 0 else 0) * (0.5 if at_edge else 1), hull))
+        for _, hull in sorted(cands, key=lambda s: -s[0]):
+            quad = self.fit_quad(hull, frame.shape)
+            if quad is None:
+                continue
+            # The table area is the corner quadrilateral, which also covers a corner hidden by a player
+            self.table_mask = np.zeros(mask.shape, np.uint8)
+            cv2.fillPoly(self.table_mask, [quad], 255)
+            return True, quad
+        return False, None
 
     MIN_TABLE_AREA = 0.08  # fraction of the captured frame
 
@@ -194,7 +198,7 @@ class SnookerVision:
         """
         h, w = frame.shape[:2]
         radii = [radius_at(x, y) for x, y in inner_poly]
-        r_min, r_max = int(min(radii) * 0.6), int(max(radii) * 1.4)
+        r_min, r_max = int(min(radii) * 0.6), int(max(radii) * 1.46)
         if r_min < 3:
             return []
 
@@ -216,15 +220,14 @@ class SnookerVision:
         diff = np.clip(diff * 3, 0, 255).astype(np.uint8)
         diff[near_play == 0] = 0
 
+        blurred = cv2.GaussianBlur(diff, (5, 5), 1.5)
         circles = cv2.HoughCircles(
-            cv2.GaussianBlur(diff, (5, 5), 1.5), cv2.HOUGH_GRADIENT_ALT, dp=1.5,
+            blurred, cv2.HOUGH_GRADIENT_ALT, dp=1.5,
             minDist=r_min * 1.5, param1=150, param2=0.6, minRadius=r_min, maxRadius=r_max
         )
-        if circles is None:
-            return []
 
         balls = []
-        for x, y, r in circles[0]:
+        for x, y, r in (circles[0] if circles is not None else []):
             if not (0 <= int(y) < h and 0 <= int(x) < w) or play[int(y), int(x)] == 0:
                 continue
             x, y = float(x), float(y)
@@ -232,7 +235,33 @@ class SnookerVision:
             if not 0.7 <= r / radius_at(x, y) <= 1.35:
                 continue
             balls.append((x, y, float(r)))
+        self._recover_blobs(blurred, play, radius_at, balls)
         return balls
+
+    BLOB_MIN_DIFF = 90     # _recover_blobs: a patch at least this far from the cloth (3 x Lab distance)
+    BLOB_MIN_FILL = 0.6    # ... and this solid
+
+    def _recover_blobs(self, diff, play, radius_at, balls):
+        """
+        Circle detection on a small, dark ball far from the camera (the brown on the baulk line)
+        can miss it outright, depending on the exact scale. Such a ball is still a solid, round
+        patch far from the cloth colour: add ball-sized round patches no circle covers.
+        """
+        _, mask = cv2.threshold(diff, self.BLOB_MIN_DIFF, 255, cv2.THRESH_BINARY)
+        mask &= play
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in contours:
+            (x, y), r = cv2.minEnclosingCircle(c)
+            x, y, r = float(x), float(y), float(r)
+            r_exp = radius_at(x, y)
+            if not 0.7 * r_exp <= r <= 1.25 * r_exp:
+                continue
+            if cv2.contourArea(c) / (np.pi * r * r) < self.BLOB_MIN_FILL:
+                continue
+            if any(np.hypot(x - b[0], y - b[1]) < b[2] + r for b in balls):
+                continue
+            balls.append((x, y, r))
 
     CLOTH_BRIGHTNESS = 145.0   # typical median V of the cloth; frames are scaled to this
     MIN_DETECT_RADIUS = 11.0   # balls smaller than this (px) are detected on an upscaled frame
@@ -273,10 +302,15 @@ class SnookerVision:
             poly = [(x * k, y * k) for x, y in inner_poly]
             balls = self.detect_balls(frame, poly, lambda x, y: radius_at(x / k, y / k) * k)
             cue = self.detect_cue_ball(frame)
-            if cue is not None and all(np.hypot(b[0] - cue[0], b[1] - cue[1]) > cue[2] for b in balls):
-                # The bright patch is only the lit top of the ball: fit the whole outline instead
-                fitted = self.refine_circle(frame, cue[0], cue[1], radius_at(cue[0] / k, cue[1] / k) * k)
-                balls.append(fitted if fitted is not None else tuple(float(v) for v in cue))
+            if cue is not None:
+                # A specular highlight on a coloured ball is bright but much smaller than the ball,
+                # and it sits on a ball already found. Only add a cue the highlight doesn't overlap.
+                expect = radius_at(cue[0] / k, cue[1] / k) * k
+                clear = all(np.hypot(b[0] - cue[0], b[1] - cue[1]) > max(cue[2], 0.85 * expect) for b in balls)
+                if clear:
+                    # The bright patch is only the lit top of the ball: fit the whole outline instead
+                    fitted = self.refine_circle(frame, cue[0], cue[1], expect)
+                    balls.append(fitted if fitted is not None else tuple(float(v) for v in cue))
             if exclude is not None:
                 balls = [b for b in balls if not exclude(b[0] / k, b[1] / k)]
             labels = self.classify_balls(frame, balls, cloth_hue)
@@ -286,7 +320,10 @@ class SnookerVision:
                 if green is not None and (exclude is None or not exclude(green[0] / k, green[1] / k)):
                     balls.append(green)
                     labels.append("green")
-            occluded = self.occluder_mask(frame, smallest * k)
+            self._recover_blue(frame, poly, lambda x, y: radius_at(x / k, y / k) * k, cloth_hue, balls, labels,
+                                  lambda b: exclude is not None and exclude(b[0] / k, b[1] / k))
+            # Only consulted for unrecognised circles, and slow on the upscaled frame: skip it otherwise
+            occluded = self.occluder_mask(frame, smallest * k) if "unknown" in labels else None
         finally:
             self.table_mask = table_mask
         out = []
@@ -297,7 +334,60 @@ class SnookerVision:
             if label == "unknown" and occluded[min(int(y), occluded.shape[0] - 1), min(int(x), occluded.shape[1] - 1)]:
                 continue
             out.append((x / k, y / k, r / k, label))
-        return out
+        return self.drop_duplicates(out)
+
+    def _recover_blue(self, frame, poly, radius_at, cloth_hue, balls, labels, excluded):
+        """The blue ball if no circle was found for it: a small one can be missed, but no other ball is as blue."""
+        if "blue" in labels or cloth_hue is None:
+            return
+        blue = self.find_blue_ball(frame, poly, radius_at, cloth_hue, balls)
+        if blue is not None and not excluded(blue):
+            balls.append(blue)
+            labels.append("blue")
+
+    def find_blue_ball(self, frame, inner_poly, radius_at, cloth_hue, known):
+        """A ball-sized blob far bluer than the cloth (more than the green ball ever is): the blue ball."""
+        h, w = frame.shape[:2]
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        hue = hsv[..., 0].astype(np.float32)
+        mask = ((hue > cloth_hue + self.GREEN_MAX_HUE_ABOVE_CLOTH) & (hue <= 130) & (hsv[..., 1] >= 80)
+                & (hsv[..., 2] >= 45)).astype(np.uint8) * 255
+        play = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(play, [np.int32(inner_poly)], 255)
+        mask = cv2.morphologyEx(mask & play, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best = None
+        for c in contours:
+            (x, y), r = cv2.minEnclosingCircle(c)
+            r_exp = radius_at(x, y)
+            area = cv2.contourArea(c)
+            if not (0.4 * r_exp <= r <= 1.4 * r_exp) or area < 0.2 * np.pi * r_exp ** 2:
+                continue
+            if area / (np.pi * r * r) < 0.45:
+                continue
+            if any(np.hypot(x - b[0], y - b[1]) < b[2] for b in known):
+                continue
+            if best is None or area > best[0]:
+                best = (area, float(x), float(y), float(r_exp))
+        return None if best is None else best[1:]
+
+    @staticmethod
+    def drop_duplicates(balls):
+        """
+        One ball found twice: a dark ball's lit top and shaded bottom read as two circles. Its
+        colour goes to one of them and the other is left unrecognised, overlapping it. Distance
+        alone can't tell this from two touching balls (seen from the side of the table, touching
+        balls look as close as this), so only an unrecognised circle on top of another ball goes.
+        """
+        kept = [i for i, b in enumerate(balls) if b[3] != "unknown"]
+        for i in range(len(balls)):
+            if balls[i][3] != "unknown":
+                continue
+            x, y, r = balls[i][:3]
+            if all(np.hypot(balls[j][0] - x, balls[j][1] - y) >= SnookerVision.DUPLICATE_GAP * max(r, balls[j][2])
+                   for j in kept):
+                kept.append(i)
+        return [balls[i] for i in sorted(kept)]
 
     def occluder_mask(self, frame, ball_r):
         """
@@ -321,6 +411,43 @@ class SnookerVision:
             if np.any(region & (edge > 0)):
                 occluded |= region
         return occluded
+
+    def tracking_occluder_mask(self, frame, inner_poly, radius_at, tracks):
+        """Return an original-coordinate lookup for tracking-only occlusion evidence."""
+        h, w = frame.shape[:2]
+        scale = min(1, 480 / w)
+        small = cv2.resize(frame, (int(np.floor(w * scale + 0.5)), int(np.floor(h * scale + 0.5))),
+                           interpolation=cv2.INTER_NEAREST)
+        rows, cols = small.shape[:2]
+        sx, sy = cols / w, rows / h
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        cloth = cv2.inRange(hsv, self.green_lower, self.green_upper)
+        play = np.zeros((rows, cols), np.uint8)
+        poly = np.array([[x * sx, y * sy] for x, y in inner_poly])
+        cv2.fillPoly(play, [poly.astype(np.int32)], 255)
+        raw = play & cv2.bitwise_not(cloth)
+        established = 0
+        for t in tracks:
+            if not t.confirmed or t.uncertain:
+                continue
+            established += 1
+            cv2.circle(raw, (int(np.floor(t.pos[0] * sx + 0.5)), int(np.floor(t.pos[1] * sy + 0.5))),
+                       int(np.ceil(t.r * scale * 1.25)), 0, -1)
+        n, labels, stats, centres = cv2.connectedComponentsWithStats(raw)
+        big = np.zeros(n, np.uint8)
+        for i in range(1, n):
+            r = radius_at(centres[i, 0] / sx, centres[i, 1] / sy) * scale
+            if stats[i, cv2.CC_STAT_AREA] > (3 if established else 6) * np.pi * r * r:
+                big[i] = 255
+        raw = big[labels]
+        radius = int(np.ceil(1.5 * scale * max(radius_at(x, y) for x, y in inner_poly)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+        grown = cv2.dilate(raw, kernel)
+
+        def lookup(x, y):
+            xx, yy = int(np.floor(x * sx)), int(np.floor(y * sy))
+            return 0 <= xx < cols and 0 <= yy < rows and grown[yy, xx] != 0
+        return lookup
 
     def find_green_ball(self, frame, inner_poly, radius_at, cloth_hue, cloth_sat, known):
         """
@@ -351,11 +478,17 @@ class SnookerVision:
                 continue
             if any(np.hypot(x - b[0], y - b[1]) < b[2] for b in known):
                 continue
+            # The middle as blue as the blue ball: it is that ball, its circle missed
+            rr = 0.5 * r_exp
+            ys, xs = np.ogrid[:h, :w]
+            disc = (xs - x) ** 2 + (ys - y) ** 2 <= rr * rr
+            if disc.any() and np.median(hue[disc]) > cloth_hue + self.GREEN_MAX_HUE_ABOVE_CLOTH:
+                continue
             if best is None or area > best[0]:
                 best = (area, float(x), float(y), float(r_exp))
         return None if best is None else best[1:]
 
-    def refine_circle(self, frame, x, y, r_exp):
+    def refine_circle(self, frame, x, y, r_exp, fit_radius=14):
         """
         Fits the whole outline of the ball near (x, y): a ball's lower half is in shade, so a
         bright-patch detection sits too high and too small. Looks for a ball-sized circle in the
@@ -369,7 +502,7 @@ class SnookerVision:
         if x1 - x0 < 8 or y1 - y0 < 8:
             return None
         roi = frame[y0:y1, x0:x1]
-        k = max(1.0, 14.0 / r_exp)
+        k = max(1.0, fit_radius / r_exp)
         if k > 1:
             roi = cv2.resize(roi, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
         rk = r_exp * k
@@ -388,6 +521,226 @@ class SnookerVision:
         if np.hypot(bx - cx, by - cy) > 0.8 * rk:
             return None
         return float(bx / k + x0), float(by / k + y0), float(br / k)
+
+    def refine_ball_centre(self, frame, x, y, r):
+        fit = self.refine_circle(frame, x, y, r, 28)
+        return fit if fit is not None and np.hypot(fit[0] - x, fit[1] - y) <= 0.3 * r else None
+
+    # Where to look for each cushion's nose, in ball radii in from the green outline, and how far
+    # off the fitted line (radii) a sample may be and still count
+    NOSE_SEARCH = (0.4, 4.0)
+    # Grey levels below the bed's brightness that still count as bed when looking for a gap
+    # between a ball and a cushion
+    GAP_TOLERANCE = 4
+    # An unrecognised circle whose centre is closer than this many radii to another ball is part of it
+    DUPLICATE_GAP = 1.2
+    NOSE_INLIER = 0.3
+    # A side whose nose can't be found: the usual cushion width in from the outline (geometry's
+    # RAIL_OUTLINE, 35 mm), in ball radii (26.25 mm)
+    RAIL_OUTLINE_RADII = 35 / 26.25
+    # The green ball's hue above the cloth's: 10-25 in the test broadcasts, the blue ball's 39-48
+    GREEN_MAX_HUE_ABOVE_CLOTH = 32
+
+    def find_noses(self, frame, quad, radius_at):
+        """
+        The playing area's corners in camera pixels (TL, TR, BR, BL): where the four cushion nose
+        lines meet, found in the picture rather than assumed a fixed distance in from the green
+        outline (that distance looks different on every table and from every camera).
+
+        quad: the green outline's corners TL, TR, BR, BL in the main broadcast view (far cushion at
+        the top). Each side is sampled along its length, looking inwards for the foot of the cushion:
+          far cushion   its face is towards the camera and in shadow: the nose is where that dark
+                        band gives way to the bed
+          near cushion  only its top shows: the nose is where that bright band drops to the bed
+          side cushions the shadow line along the foot of the cushion, the darkest point
+        A straight line is fitted to each side's samples, ignoring strays (a ball, a hand, a pocket).
+        One side with too few samples on a line is taken the usual cushion width in from the
+        outline instead; returns None if more than one is.
+        """
+        gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(np.float32)
+        height, width = gray.shape
+        c = np.asarray(quad, dtype=float)
+        centre = c.mean(axis=0)
+        lo_r, hi_r = self.NOSE_SEARCH
+        lines, missing, estimated = [], 0, [False] * 4
+        for k in range(4):
+            a, b = c[k], c[(k + 1) % 4]
+            d = (b - a) / np.linalg.norm(b - a)
+            n = np.array([-d[1], d[0]])
+            if np.dot(centre - (a + b) / 2, n) < 0:
+                n = -n
+            pts, radii = [], []
+            for t in np.linspace(0.08, 0.92, 43):
+                if k in (1, 3) and abs(t - 0.5) < 0.09:
+                    continue                                  # the middle pocket
+                p = a + (b - a) * t
+                r = float(radius_at(float(p[0]), float(p[1])))
+                length = int(hi_r * r)
+                prof = []
+                for step in range(length):
+                    q = p + n * step
+                    x, y = int(round(q[0])), int(round(q[1]))
+                    if not (0 <= x < width and 0 <= y < height):
+                        break
+                    prof.append(gray[y, x])
+                if len(prof) < length:
+                    continue
+                prof = np.asarray(prof)
+                lo = int(lo_r * r)
+                if k == 0:
+                    step = lo + int(np.argmax(np.diff(prof)[lo:]))
+                elif k == 2:
+                    step = lo + int(np.argmin(np.diff(prof)[lo:]))
+                else:
+                    step = lo + int(np.argmin(prof[lo:length - int(r)]))
+                pts.append(p + n * step)
+                radii.append(r)
+            line = _robust_line(np.asarray(pts), np.asarray(radii) * self.NOSE_INLIER, d) if len(pts) >= 8 else None
+            if line is None:
+                # One side the picture doesn't show clearly (uneven light along it, a player in the
+                # way) is taken the usual cushion width in from the outline, so the other three are
+                # still used. Two or more missing: the outline isn't to be trusted either.
+                missing += 1
+                estimated[k] = True
+                if missing > 1:
+                    return None
+                inset = self.RAIL_OUTLINE_RADII
+                q0 = a + n * inset * float(radius_at(float(a[0]), float(a[1])))
+                q1 = b + n * inset * float(radius_at(float(b[0]), float(b[1])))
+                line = ((q0 + q1) / 2, (q1 - q0) / np.linalg.norm(q1 - q0))
+            lines.append(line)
+        if missing:
+            # The main camera is square on to the table: the far and near noses run the same way,
+            # the side ones mirror each other. An estimated side that doesn't (the outline bent by
+            # a player over it) is as wrong as that outline.
+            k = next(i for i in range(4) if estimated[i])
+            u, w = np.asarray(lines[k][1], float), np.asarray(lines[(k + 2) % 4][1], float)
+            if k % 2:
+                w = np.array([-w[0], w[1]])
+            if abs(u @ w) < np.cos(np.radians(_NOSE_MAX_TILT)):
+                return None
+        corners = [_intersect(lines[i - 1], lines[i]) for i in range(4)]   # left/far, far/right, ...
+        if any(p is None for p in corners):
+            return None
+        return [np.asarray(p, dtype=np.float32) for p in corners]
+
+    def touches_cushion(self, frame, centre, radius, area):
+        """
+        True if the ball at centre (camera px, on-screen radius px) is against a cushion: looking
+        from its edge to the foot of the nearest cushion (a side of area, the playing area's corners
+        in camera px), the picture shows no cloth as bright as the bed around the ball. A ball with
+        a gap shows a strip of bed between them, however narrow; one touching shows only its own
+        edge and the cushion's shadow. Judged from the picture alone, so it holds for any table and
+        camera.
+        """
+        c = np.asarray(centre, dtype=float)
+        r = float(radius)
+        poly = [np.asarray(p, dtype=float) for p in area]
+        best = None
+        for k in range(len(poly)):
+            a, b = poly[k], poly[(k + 1) % len(poly)]
+            u = (b - a) / np.linalg.norm(b - a)
+            t = float(np.dot(c - a, u))
+            if not 0 <= t <= np.linalg.norm(b - a):
+                continue
+            foot = a + u * t
+            dist = float(np.linalg.norm(foot - c))
+            if best is None or dist < best[0]:
+                best = (dist, (foot - c) / max(dist, 1e-9))
+        if best is None or best[0] - r > 2 * r:
+            return False
+        dist, d = best
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        height, width = gray.shape
+
+        def px(q):
+            x, y = int(round(q[0])), int(round(q[1]))
+            return (y, x) if 0 <= x < width and 0 <= y < height else None
+
+        # The bed's brightness around the ball, away from the cushion
+        side = np.array([-d[1], d[0]])
+        samples = [gray[at] for dirn in (-d, side, -side) for s in np.arange(1.5 * r, 2.5 * r)
+                   if (at := px(c + dirn * s)) is not None]
+        if not samples:
+            return False
+        bed = float(np.median(samples))
+        run = 0
+        for s in np.arange(r + 1.5, dist + min(3.0, 0.3 * r) + 0.01):
+            at = px(c + d * s)
+            if at is None:
+                break
+            hue, sat, _ = hsv[at]
+            cloth = 35 <= hue <= 85 and sat >= 40
+            if cloth and gray[at] >= bed - self.GAP_TOLERANCE:
+                run += 1
+                if run >= 2:
+                    return False
+            else:
+                run = 0
+        return True
+
+    def pocket_openings(self, frame, jaws, radius_at):
+        """
+        Where each pocket opening actually is on this frame, in camera pixels, or None when
+        it can't be seen (a player or a graphic covers it).
+
+        The cushion jaw is still on the cloth, so a line drawn there stops on the rail. The
+        opening is a short dark run just outside the jaw, and it always sits against the
+        light pocket leather. A dark mass with no leather nearby is a player, not a hole.
+        """
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        height, width = frame.shape[:2]
+        centre = np.mean(np.asarray(jaws, dtype=float), axis=0)
+        openings = []
+        for jaw in jaws:
+            jaw = np.asarray(jaw, dtype=float)
+            radius = max(float(radius_at(float(jaw[0]), float(jaw[1]))), 6.0)
+            away = jaw - centre
+            norm = float(np.linalg.norm(away))
+            if norm < 1:
+                openings.append(None)
+                continue
+            away /= norm
+            run = None
+            hit = None
+            for dist in range(0, int(4.5 * radius)):
+                point = jaw + away * dist
+                x, y = int(round(point[0])), int(round(point[1]))
+                if not (1 <= x < width - 1 and 1 <= y < height - 1):
+                    break
+                hue, sat, val = (int(v) for v in hsv[y, x])
+                cloth = 32 <= hue <= 95 and sat >= 45
+                dark = val < 115 and not cloth and val < 170
+                # The leather facing of a middle pocket is only a pixel or two past the gap
+                leather = val >= 175 and sat <= 90 and (hue <= 40 or hue >= 160)
+                if dark:
+                    if run is None:
+                        run = dist
+                    if dist - run >= 3 and run >= 0.4 * radius:
+                        hit = jaw + away * (run + 0.4 * radius)
+                        break
+                elif run is not None and leather and run >= 0.35 * radius:
+                    hit = jaw + away * run
+                    break
+                else:
+                    run = None
+            if hit is not None and not self._leather_near(hsv, hit, 1.3 * radius):
+                hit = None
+            openings.append(None if hit is None else hit.astype(np.float32))
+        return openings
+
+    def _leather_near(self, hsv, point, radius):
+        """True if the light pocket leather (cream / white) is within radius of point."""
+        height, width = hsv.shape[:2]
+        x, y = int(round(float(point[0]))), int(round(float(point[1])))
+        radius = int(radius)
+        y0, y1 = max(0, y - radius), min(height, y + radius)
+        x0, x1 = max(0, x - radius), min(width, x + radius)
+        patch = hsv[y0:y1, x0:x1]
+        hue, sat, val = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+        leather = (val >= 175) & (sat <= 90) & ((hue <= 40) | (hue >= 160))
+        return bool(leather.any())
 
     def is_cloth_at(self, frame, x, y, r):
         """True if the spot (a ball-sized disc) is almost entirely bare cloth."""
@@ -454,6 +807,12 @@ class SnookerVision:
                     labels.append("white"); scores.append((130 - A) * 4 + (L - ss) / 10)
                 else:
                     labels.append("reddish"); scores.append(0.0); reddish.append(i)
+            elif L > 140 and ss < 160 and A < 122 and B < 188 and 25 <= hh <= 50:
+                # A cream cue ball under a green cast (cloth reflected in it, a tinted broadcast): far
+                # more saturated than a neutral white, but still yellow-green and with no red in it.
+                # The yellow ball is more orange and far more saturated; over-exposed it loses its
+                # orange (hue 30, a* 110) but stays strongly yellow (sat 167+, Lab b* 200+; this white ~172).
+                labels.append("white"); scores.append((130 - A) * 4 + (L - ss) / 10)
             elif ss < 60 and vv < 150:
                 # Dark grey: no snooker ball is grey (clothing, a cue, a shadowed hand)
                 labels.append("cloth"); scores.append(0.0)
@@ -506,6 +865,10 @@ class TableLock:
     also works while a player leans over the table and hides a corner.
     Close-ups of people or part of the table never match and draw nothing.
     """
+    SMALL_W, SMALL_H = 480, 270
+    RING_GAP, RING = 1, 2
+    MIN_CLOTH, MAX_BAND_CLOTH = 0.55, 0.25
+
     def __init__(self, frames_needed=8, iou_threshold=0.8, max_views=4):
         self.frames_needed = frames_needed
         self.iou_threshold = iou_threshold
@@ -531,7 +894,7 @@ class TableLock:
 
     @staticmethod
     def _small(mask):
-        return cv2.resize(mask, (160, 90), interpolation=cv2.INTER_NEAREST) > 0
+        return cv2.resize(mask, (TableLock.SMALL_W, TableLock.SMALL_H), interpolation=cv2.INTER_NEAREST) > 0
 
     def _add_view(self, corners, full_mask):
         # Use the corner quadrilateral as the table area: the outline seen in this frame
@@ -540,8 +903,24 @@ class TableLock:
         cv2.fillPoly(full_mask, [np.int32(np.round(corners))], 255)
         if len(self.views) >= self.max_views:
             self.views.pop(0)  # forget the oldest view
-        self.views.append({"corners": corners, "full_mask": full_mask, "mask": self._small(full_mask)})
+        small = self._small(full_mask)
+        self.views.append({"corners": corners, "full_mask": full_mask, "mask": small, "ring": self._ring(small)})
         self.active = len(self.views) - 1
+
+    @staticmethod
+    def _ring(small):
+        def dilate(radius):
+            return cv2.dilate(small.astype(np.uint8), np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)) > 0
+        return dilate(TableLock.RING_GAP + TableLock.RING) & ~dilate(TableLock.RING_GAP)
+
+    def _in_place(self, view, green):
+        area, ring = view["mask"], view["ring"]
+        if not area.any() or not ring.any():
+            return False
+        band_cloth = float(np.mean(green[ring]))
+        if "band_ref" not in view:
+            view["band_ref"] = band_cloth
+        return np.mean(green[area]) >= self.MIN_CLOTH and band_cloth <= view["band_ref"] + self.MAX_BAND_CLOTH
 
     def lock_manual(self, corners, frame_shape):
         mask = np.zeros(frame_shape[:2], np.uint8)
@@ -571,9 +950,17 @@ class TableLock:
                     return False
         return True
 
-    def observe(self, is_table, approx, table_mask, portrait):
+    def observe(self, is_table, approx, table_mask, portrait, green=None, rows=0, cols=0):
         """Feed one frame's detection. Returns True if this frame shows a known full-table view."""
+        was = self.active
         self.active = None
+        if green is not None:
+            for i in sorted(range(len(self.views)), key=lambda i: i != was):
+                view = self.views[i]
+                if view["full_mask"].shape == (rows, cols) and self._in_place(view, green):
+                    self.active = i
+                    self._candidates = []
+                    return True
         if not is_table or table_mask is None:
             self._candidates = []
             return False
@@ -624,3 +1011,73 @@ if __name__ == "__main__":
         is_main, _ = vision.detect_main_view(test_img)
         cue_ball = vision.detect_cue_ball(test_img)
         print(f"{name}: main view={is_main}, cue ball={cue_ball}")
+
+
+def _refine_line(pts, tol, keep, need):
+    """Refit on the points within tol of the line through the kept ones until it settles; the line
+    (point, unit direction), or None when fewer than the fraction need of the points agree."""
+    for _ in range(6):
+        if keep.sum() < 2:
+            return None
+        p = pts[keep].mean(axis=0)
+        _, _, vt = np.linalg.svd(pts[keep] - p)
+        u = vt[0]
+        new = np.abs((pts - p) @ np.array([-u[1], u[0]])) <= tol
+        if (new == keep).all():
+            break
+        keep = new
+    if keep.mean() < need:
+        return None
+    return p, u
+
+
+def _robust_line(pts, tol, direction=None):
+    """Line (point, unit direction) through pts, refitted on the points within tol of it; None
+    when too few agree. With a direction (the green outline's side the samples were taken from),
+    the first fit is the line that way through the median sample, so strays (a ball, a highlight)
+    can't pull it off before it starts. The nose isn't quite parallel to the outline in the
+    picture, so if that start finds too few, the line through the two samples most others agree
+    with is tried, kept only if it is close to the outline's direction and most samples agree."""
+    pts = np.asarray(pts, dtype=float)
+    tol = np.maximum(np.broadcast_to(np.asarray(tol, dtype=float), (len(pts),)), 1.0)
+    if direction is None:
+        return _refine_line(pts, tol, np.ones(len(pts), dtype=bool), 0.6)
+    d = np.asarray(direction, dtype=float) / np.linalg.norm(direction)
+    n = np.array([-d[1], d[0]])
+    off = pts @ n
+    line = _refine_line(pts, tol, np.abs(off - np.median(off)) <= tol, 0.6)
+    if line is not None:
+        return line
+    best, most = None, 0
+    cos_max = np.cos(np.radians(_NOSE_MAX_TILT))
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            v = pts[j] - pts[i]
+            length = np.linalg.norm(v)
+            if length == 0 or abs(v @ d) / length < cos_max:
+                continue
+            k = np.abs((pts - pts[i]) @ np.array([-v[1], v[0]]) / length) <= tol
+            if k.sum() > most:
+                most, best = int(k.sum()), k
+    if best is None or most < _PAIR_AGREE * len(pts):
+        return None
+    line = _refine_line(pts, tol, best, _PAIR_AGREE)
+    if line is None or abs(line[1] @ d) < cos_max:
+        return None
+    return line
+
+
+# The second try at a cushion line: how far its direction may be off the outline's (degrees) and
+# how many of the samples must agree. A player over a corner bends the outline and leaves a
+# minority of samples on the wrong edge, tilted against it: 全台_1, 67% and 3.7 degrees.
+_NOSE_MAX_TILT = 2.5
+_PAIR_AGREE = 0.7
+
+
+def _intersect(l1, l2):
+    (p, u), (q, w) = l1, l2
+    a = np.array([u, -w]).T
+    if abs(np.linalg.det(a)) < 1e-9:
+        return None
+    t = np.linalg.solve(a, q - p)
+    return p + u * t[0]

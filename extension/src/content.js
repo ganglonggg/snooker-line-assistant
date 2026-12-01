@@ -17,6 +17,7 @@
   if (window.__snookerOverlay) return;
   window.__snookerOverlay = true;
 
+  const CAPTURE_MAX_WIDTH = 1920; // retain native detail for local ball-centre fits
   const ANALYSIS_MAX_WIDTH = 1280;  // frames are scaled down to at most this width for analysis
   const SEND_INTERVAL_MS = 100;     // how often to send a frame while the video plays
   const PAUSED_INTERVAL_MS = 400;   // ... and while it's paused (still useful for studying a position)
@@ -106,7 +107,7 @@
 
   let captureCanvas = null, captureCtx = null;
   function captureFrame(v) {
-    const scale = Math.min(1, ANALYSIS_MAX_WIDTH / v.videoWidth);
+    const scale = Math.min(1, CAPTURE_MAX_WIDTH / v.videoWidth);
     const w = Math.round(v.videoWidth * scale), h = Math.round(v.videoHeight * scale);
     if (!captureCanvas || captureCanvas.width !== w || captureCanvas.height !== h) {
       captureCanvas = new OffscreenCanvas(w, h);
@@ -216,7 +217,7 @@
         try {
           const f = captureFrame(video);
           busy = true; busySince = now;
-          send({ type: 'frame', w: f.w, h: f.h, buf: f.buf, t: now / 1000 }, [f.buf]);
+          send({ type: 'frame', w: f.w, h: f.h, buf: f.buf, analysisWidth: ANALYSIS_MAX_WIDTH, t: now / 1000 }, [f.buf]);
           if (error && error.startsWith('无法读取')) error = null;
         } catch (err) {
           error = '无法读取视频画面（该视频可能受版权保护）';
@@ -249,13 +250,20 @@
       lines.push([text + (s.state === 'settled' || s.state === 'moving' ? `　${s.balls.length} 颗球` : ''), colour]);
       headColour = colour;
       drawShot(s, p.w / result.w, p.h / result.h);
+      if (showBalls) {
+        const ev = s.lastMotion;
+        lines.push([ev ? `运动：${ev.reason} (${Math.round(ev.x)}, ${Math.round(ev.y)}) t=${ev.t.toFixed(1)}s` : '运动：无记录', '#aaa']);
+        lines.push([`识别耗时：${result.ms == null ? '—' : result.ms.toFixed(0) + ' ms'}`, '#aaa']);
+      }
       if (s.targetColour) lines.push([`目标：${COLOUR_NAMES[s.targetColour] || s.targetColour}`, '#ff0']);
       if (s.plan) {
         lines.push(s.plan.blocked
           ? [`被挡住：路线上有 ${s.plan.blockers.length} 颗球`, '#ff4040']
-          : [`路线畅通，切角 ${Math.round(s.plan.cutDeg)}°`, '#3f3']);
+          : [`路线畅通，切角 ${Math.round(s.plan.cutDeg)}°，袋口两侧各余 ${Math.round(s.plan.marginMm)} 毫米`, '#3f3']);
       } else if (s.noPocket) {
         lines.push(['切角太薄，没有能进的袋', '#ffa500']);
+      } else if (s.state === 'settled' && s.targetId !== null && s.cueId === null) {
+        lines.push(['没找到白球，暂时画不了线', '#ffa500']);
       } else if (s.state === 'settled' && s.targetId === null) {
         lines.push(['按住 Alt（Mac 上是 Option）点一颗球作为目标', '#ddd']);
       }
@@ -310,6 +318,13 @@
     line(plan.pot[0], plan.pot[1], 'rgba(255,255,0,0.9)', []);            // pot line
     line(plan.cuePath[0], plan.cuePath[1], 'rgba(0,255,255,0.9)', [2, 5]); // cue ball after contact
     ctx.setLineDash([]);
+    // The pocket's opening between its jaws, and the point in it the object ball is sent through
+    if (plan.jaws && plan.aimPoint) {
+      line(plan.jaws[0], plan.jaws[1], 'rgba(255,255,0,0.9)', []);
+      const [ax, ay] = P(plan.aimPoint);
+      ctx.fillStyle = '#ff0';
+      ctx.beginPath(); ctx.arc(ax, ay, 3.5, 0, 2 * Math.PI); ctx.fill();
+    }
     ctx.strokeStyle = '#f00'; ctx.lineWidth = 3;
     for (const b of plan.blockers) { const [x, y] = P(b); ctx.beginPath(); ctx.arc(x, y, 14, 0, 2 * Math.PI); ctx.stroke(); }
   }

@@ -229,6 +229,9 @@ class OverlayWindow(QMainWindow):
         if a.no_pocket and a.state == "settled":
             painter.setPen(QColor(255, 165, 0))
             painter.drawText(10, 80, "No pottable pocket for this ball (cut too thin)")
+        elif a.state == "settled" and a.target is not None and a.cue_ball is None:
+            painter.setPen(QColor(255, 165, 0))
+            painter.drawText(10, 80, "Cue ball not found: no lines for now")
         if self.last_error:
             painter.setPen(QColor(255, 80, 80))
             painter.drawText(10, 100, f"Error: {self.last_error}")

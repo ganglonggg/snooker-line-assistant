@@ -77,6 +77,33 @@
     return list;  // caller deletes each
   }
 
+  /** Bounding cv.Rect of a mask's non-zero pixels, grown by margin and kept inside the mask. */
+  function tableBox(mask, margin) {
+    const r = cv.boundingRect(mask);
+    const x = Math.max(r.x - margin, 0), y = Math.max(r.y - margin, 0);
+    const x1 = Math.min(r.x + r.width + margin, mask.cols), y1 = Math.min(r.y + r.height + margin, mask.rows);
+    return new cv.Rect(x, y, Math.max(x1 - x, 1), Math.max(y1 - y, 1));
+  }
+
+  /** A continuous copy of mat inside rect (the ROI view itself would keep the whole mat alive). */
+  function cropped(mat, rect) {
+    const view = mat.roi(rect), out = view.clone();
+    view.delete();
+    return out;
+  }
+
+  /** True if cream/white pocket leather sits within radius of point. at(x, y) reads HSV. */
+  function leatherNear(at, cols, rows, point, radius) {
+    const x = Math.round(point[0]), y = Math.round(point[1]), rad = Math.round(radius);
+    for (let yy = Math.max(0, y - rad); yy < Math.min(rows, y + rad); yy++) {
+      for (let xx = Math.max(0, x - rad); xx < Math.min(cols, x + rad); xx++) {
+        const [hue, sat, val] = at(xx, yy);
+        if (val >= 175 && sat <= 90 && (hue <= 40 || hue >= 160)) return true;
+      }
+    }
+    return false;
+  }
+
   function morphOpen(mask, kernel) {
     const out = new cv.Mat();
     cv.morphologyEx(mask, out, cv.MORPH_OPEN, kernel);
@@ -104,6 +131,64 @@
     });
   }
 
+
+  /** Line {p, u} through pts, refitted on the points within tol[i] of it; null when under 60% agree. */
+  // Refits on the points within tol of the line through the kept ones until it settles: {p, u},
+  // or null when fewer than the fraction need of the points agree.
+  function refineLine(pts, tol, keep, need) {
+    let p = null, u = null;
+    for (let iter = 0; iter < 6; iter++) {
+      const sel = pts.filter((_, i) => keep[i]);
+      if (sel.length < 2) return null;
+      p = [sel.reduce((s, q) => s + q[0], 0) / sel.length, sel.reduce((s, q) => s + q[1], 0) / sel.length];
+      let sxx = 0, sxy = 0, syy = 0;
+      for (const q of sel) { const dx = q[0] - p[0], dy = q[1] - p[1]; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+      const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+      u = [Math.cos(ang), Math.sin(ang)];
+      const next = pts.map((q, i) => Math.abs((q[0] - p[0]) * -u[1] + (q[1] - p[1]) * u[0]) <= tol[i]);
+      if (next.every((v, i) => v === keep[i])) break;
+      keep = next;
+    }
+    if (keep.filter(Boolean).length < need * pts.length) return null;
+    return { p, u };
+  }
+
+  // Line {p, u} through pts, refitted on the points within tol of it; null when too few agree.
+  // With a direction (the green outline's side the samples were taken from), the first fit is the
+  // line that way through the median sample, so strays (a ball, a highlight) can't pull it off
+  // before it starts. The nose isn't quite parallel to the outline in the picture, so if that
+  // start finds too few, the line through the two samples most others agree with is tried, kept
+  // only if it is close to the outline's direction and most samples agree. Port of _robust_line.
+  function robustLine(pts, tol, direction = null) {
+    tol = tol.map(t => Math.max(t, 1));
+    if (!direction) return refineLine(pts, tol, pts.map(() => true), 0.6);
+    const len = Math.hypot(direction[0], direction[1]), d = [direction[0] / len, direction[1] / len], n = [-d[1], d[0]];
+    const off = pts.map(q => q[0] * n[0] + q[1] * n[1]), mid = median(off);
+    const line = refineLine(pts, tol, off.map((o, i) => Math.abs(o - mid) <= tol[i]), 0.6);
+    if (line) return line;
+    const cosMax = Math.cos(SnookerVision.NOSE_MAX_TILT * Math.PI / 180);
+    let best = null, most = 0;
+    for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {
+      const vx = pts[j][0] - pts[i][0], vy = pts[j][1] - pts[i][1], l = Math.hypot(vx, vy);
+      if (l === 0 || Math.abs(vx * d[0] + vy * d[1]) / l < cosMax) continue;
+      const k = pts.map((q, m) => Math.abs((q[0] - pts[i][0]) * -vy + (q[1] - pts[i][1]) * vx) / l <= tol[m]);
+      const c = k.filter(Boolean).length;
+      if (c > most) { most = c; best = k; }
+    }
+    if (!best || most < SnookerVision.PAIR_AGREE * pts.length) return null;
+    const second = refineLine(pts, tol, best, SnookerVision.PAIR_AGREE);
+    if (!second || Math.abs(second.u[0] * d[0] + second.u[1] * d[1]) < cosMax) return null;
+    return second;
+  }
+
+  function intersectLines(l1, l2) {
+    const det = l1.u[0] * -l2.u[1] - l1.u[1] * -l2.u[0];
+    if (Math.abs(det) < 1e-9) return null;
+    const qx = l2.p[0] - l1.p[0], qy = l2.p[1] - l1.p[1];
+    const t = (qx * -l2.u[1] - qy * -l2.u[0]) / det;
+    return [l1.p[0] + l1.u[0] * t, l1.p[1] + l1.u[1] * t];
+  }
+
   const hypot = Math.hypot;
 
   // ---- SnookerVision ------------------------------------------------------
@@ -119,28 +204,42 @@
     /** Returns {ok, quad} where quad is 4 [x, y] corners (any order) of the full table. */
     detectMainView(frame) {
       this._setOwnMask(null);
+      this.greenSmall = null;
       const hsv = toHSV(frame);
       const mask = inRange3(hsv, GREEN_LO, GREEN_HI);
       hsv.delete();
+      this.greenSmall = TableLock.small(mask);   // for TableLock: is a known view still in place?
       const total = mask.rows * mask.cols;
       // The table can be small when the capture covers a whole web page around the player
       if (cv.countNonZero(mask) / total < SnookerVision.MIN_TABLE_AREA) { mask.delete(); return { ok: false }; }
 
       const contours = contoursOf(mask);
-      let best = null, bestArea = -1;
-      for (const c of contours) { const a = cv.contourArea(c); if (a > bestArea) { bestArea = a; best = c; } }
-      const result = (() => {
-        if (!best || bestArea < total * SnookerVision.MIN_TABLE_AREA) return { ok: false };
-        // Balls are holes in the green contour, so use the convex hull
+      // The table is not always the biggest green thing in the picture (a green sponsor wall
+      // behind it can be just as big). Among the big green areas prefer the one that looks like
+      // a table: solid (a wall with lettering is full of holes) and clear of the frame edges.
+      const cands = [];
+      for (const c of contours) {
+        const area = cv.contourArea(c);
+        if (area < total * SnookerVision.MIN_TABLE_AREA) continue;
         const hull = new cv.Mat();
-        cv.convexHull(best, hull, false, true);
-        const quad = SnookerVision.fitQuad(hull, frame.rows, frame.cols);
-        hull.delete();
-        if (!quad) return { ok: false };
-        // The table area is the corner quadrilateral, which also covers a corner hidden by a player
-        this._setOwnMask(fillPolyMask(frame.rows, frame.cols, quad));
-        return { ok: true, quad };
+        cv.convexHull(c, hull, false, true);   // balls are holes in the green contour, so use the hull
+        const hullArea = cv.contourArea(hull);
+        const r = cv.boundingRect(c);
+        const atEdge = r.x <= 1 || r.y <= 1 || r.x + r.width >= frame.cols - 1 || r.y + r.height >= frame.rows - 1;
+        cands.push({ hull, score: area * (hullArea > 0 ? area / hullArea : 0) * (atEdge ? 0.5 : 1) });
+      }
+      cands.sort((p, q) => q.score - p.score);
+      const result = (() => {
+        for (const { hull } of cands) {
+          const quad = SnookerVision.fitQuad(hull, frame.rows, frame.cols);
+          if (!quad) continue;
+          // The table area is the corner quadrilateral, which also covers a corner hidden by a player
+          this._setOwnMask(fillPolyMask(frame.rows, frame.cols, quad));
+          return { ok: true, quad };
+        }
+        return { ok: false };
       })();
+      for (const { hull } of cands) hull.delete();
       for (const c of contours) c.delete();
       mask.delete();
       return result;
@@ -211,7 +310,7 @@
     detectBalls(frame, innerPoly, radiusAt) {
       const h = frame.rows, w = frame.cols;
       const radii = innerPoly.map(([x, y]) => radiusAt(x, y));
-      const rMin = Math.trunc(Math.min(...radii) * 0.6), rMax = Math.trunc(Math.max(...radii) * 1.4);
+      const rMin = Math.trunc(Math.min(...radii) * 0.6), rMax = Math.trunc(Math.max(...radii) * 1.46);
       if (rMin < 3) return [];
 
       // Edges away from the table (web page text, crowd, captions) can't be balls and make
@@ -244,7 +343,6 @@
       diff.delete();
       const circles = new cv.Mat();
       cv.HoughCircles(blurred, circles, cv.HOUGH_GRADIENT_ALT, 1.5, rMin * 1.5, 150, 0.6, rMin, rMax);
-      blurred.delete();
 
       const pd = play.data, cd = circles.data32F;
       const balls = [];
@@ -257,8 +355,41 @@
         if (ratio < 0.7 || ratio > 1.35) continue;
         balls.push([x, y, r]);
       }
-      del(play, circles);
+      circles.delete();
+      this._recoverBlobs(blurred, play, radiusAt, balls);
+      del(play, blurred);
       return balls;
+    }
+
+    /**
+     * Circle detection on a small, dark ball far from the camera (the brown on the baulk line)
+     * can miss it outright, depending on the exact scale. Such a ball is still a solid, round
+     * patch far from the cloth colour: add ball-sized round patches no circle covers.
+     */
+    _recoverBlobs(diff, play, radiusAt, balls) {
+      // Only the playing area can hold one: work on its bounding box, offset by (ox, oy)
+      const box = tableBox(play, 4), ox = box.x, oy = box.y;
+      const subDiff = diff.roi(box), subPlay = cropped(play, box);
+      const mask = new cv.Mat();
+      cv.threshold(subDiff, mask, SnookerVision.BLOB_MIN_DIFF, 255, cv.THRESH_BINARY);
+      del(subDiff);
+      andInPlace(mask, subPlay);
+      subPlay.delete();
+      const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+      const opened = morphOpen(mask, kernel);
+      del(mask, kernel);
+      const contours = contoursOf(opened);
+      opened.delete();
+      for (const c of contours) {
+        const { center, radius: r } = cv.minEnclosingCircle(c);
+        const area = cv.contourArea(c);
+        c.delete();
+        const x = center.x + ox, y = center.y + oy, rExp = radiusAt(x, y);
+        if (r < 0.7 * rExp || r > 1.25 * rExp) continue;
+        if (area / (Math.PI * r * r) < SnookerVision.BLOB_MIN_FILL) continue;
+        if (balls.some(b => hypot(x - b[0], y - b[1]) < b[2] + r)) continue;
+        balls.push([x, y, r]);
+      }
     }
 
     /**
@@ -305,20 +436,42 @@
         const poly = innerPoly.map(([x, y]) => [x * k, y * k]);
         const rAt = (x, y) => radiusAt(x / k, y / k) * k;
         balls = this.detectBalls(frame, poly, rAt);
-        const cue = this.detectCueBall(frame);
-        if (cue && balls.every(b => hypot(b[0] - cue[0], b[1] - cue[1]) > cue[2])) {
-          // The bright patch is only the lit top of the ball: fit the whole outline instead
-          balls.push(this.refineCircle(frame, cue[0], cue[1], rAt(cue[0], cue[1])) || cue);
+        // The colour searches below only look inside the table, and on an upscaled frame most of
+        // the picture is crowd and captions: run them on the table's bounding box (same result,
+        // everything outside is masked off anyway). Positions in it are offset by (ox, oy).
+        const box = tableBox(this.tableMask, 8);
+        const ox = box.x, oy = box.y;
+        const sub = cropped(frame, box), subMask = cropped(this.tableMask, box);
+        owned.push(sub, subMask);
+        const subPoly = poly.map(([x, y]) => [x - ox, y - oy]);
+        const subR = (x, y) => rAt(x + ox, y + oy);
+        const toSub = list => list.map(b => [b[0] - ox, b[1] - oy, ...b.slice(2)]);
+        const fromSub = b => b && [b[0] + ox, b[1] + oy, ...b.slice(2)];
+        const fullMask = this.tableMask;
+        this.tableMask = subMask;
+        const cue = fromSub(this.detectCueBall(sub));
+        this.tableMask = fullMask;
+        if (cue) {
+          // A specular highlight on a coloured ball is bright but much smaller than the ball,
+          // and it sits on a ball already found. Only add a cue the highlight doesn't overlap.
+          const expect = rAt(cue[0], cue[1]);
+          const clear = balls.every(b => hypot(b[0] - cue[0], b[1] - cue[1]) > Math.max(cue[2], 0.85 * expect));
+          if (clear) balls.push(this.refineCircle(frame, cue[0], cue[1], expect) || cue);
         }
         // Spots that can't hold a ball (pocket mouths) go before colours are assigned, so a
         // look-alike there can't take the one-of-each colour slot from a real ball
         if (exclude) balls = balls.filter(b => !exclude(b[0] / k, b[1] / k));
         labels = this.classifyBalls(frame, balls, clothHue);
         if (!labels.includes('green') && clothHue !== null) {
-          const green = this.findGreenBall(frame, poly, rAt, clothHue, clothSat, balls);
+          const green = fromSub(this.findGreenBall(sub, subPoly, subR, clothHue, clothSat, toSub(balls)));
           if (green && !(exclude && exclude(green[0] / k, green[1] / k))) { balls.push(green); labels.push('green'); }
         }
-        occluded = this.occluderMask(frame, smallest * k);
+        if (!labels.includes('blue') && clothHue !== null) {
+          const blue = fromSub(this.findBlueBall(sub, subPoly, subR, clothHue, toSub(balls)));
+          if (blue && !(exclude && exclude(blue[0] / k, blue[1] / k))) { balls.push(blue); labels.push('blue'); }
+        }
+        // Only consulted for unrecognised circles, and slow on the upscaled frame: skip it otherwise
+        occluded = labels.includes('unknown') ? this.occluderMask(frame, smallest * k) : null;
       } finally {
         this.tableMask = tableMask;
         del(...owned);
@@ -334,7 +487,249 @@
         }
         out.push([x / k, y / k, r / k, label]);
       });
-      return out;
+      return SnookerVision.dropDuplicates(out);
+    }
+
+    /** A ball-sized blob far bluer than the cloth (more than the green ball ever is): the blue ball. */
+    findBlueBall(frame, innerPoly, radiusAt, clothHue, known) {
+      const h = frame.rows, w = frame.cols;
+      const hsv = toHSV(frame);
+      const raw = new cv.Mat(h, w, cv.CV_8UC1);
+      {
+        const s = hsv.data, d = raw.data, lo = clothHue + SnookerVision.GREEN_MAX_HUE_ABOVE_CLOTH;
+        for (let i = 0, j = 0; j < d.length; i += 3, j++) d[j] = (s[i] > lo && s[i] <= 130 && s[i + 1] >= 80 && s[i + 2] >= 45) ? 255 : 0;
+      }
+      hsv.delete();
+      const play = fillPolyMask(h, w, innerPoly);
+      andInPlace(raw, play);
+      play.delete();
+      const kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+      const mask = morphOpen(raw, kernel);
+      del(raw, kernel);
+      const contours = contoursOf(mask);
+      mask.delete();
+      let best = null;
+      for (const c of contours) {
+        const { center, radius: r } = cv.minEnclosingCircle(c);
+        const x = center.x, y = center.y, rExp = radiusAt(x, y), area = cv.contourArea(c);
+        c.delete();
+        if (r < 0.4 * rExp || r > 1.4 * rExp || area < 0.2 * Math.PI * rExp * rExp) continue;
+        if (area / (Math.PI * r * r) < 0.45) continue;
+        if (known.some(b => hypot(x - b[0], y - b[1]) < b[2])) continue;
+        if (!best || area > best[0]) best = [area, x, y, rExp];
+      }
+      return best ? best.slice(1) : null;
+    }
+
+    /**
+     * One ball found twice: a dark ball's lit top and shaded bottom read as two circles. Its
+     * colour goes to one of them and the other is left unrecognised, overlapping it. Distance
+     * alone can't tell this from two touching balls (seen from the side of the table, touching
+     * balls look as close as this), so only an unrecognised circle on top of another ball goes.
+     */
+    static dropDuplicates(balls) {
+      const kept = balls.map((b, i) => i).filter(i => balls[i][3] !== 'unknown');
+      for (let i = 0; i < balls.length; i++) {
+        if (balls[i][3] !== 'unknown') continue;
+        const [x, y, r] = balls[i];
+        if (kept.every(j => hypot(balls[j][0] - x, balls[j][1] - y) >= SnookerVision.DUPLICATE_GAP * Math.max(r, balls[j][2]))) kept.push(i);
+      }
+      return kept.sort((i, j) => i - j).map(i => balls[i]);
+    }
+
+    /**
+     * True if the ball at centre (camera px, on-screen radius px) is against a cushion: looking
+     * from its edge to the foot of the nearest cushion (a side of area, the playing area's corners
+     * in camera px), the picture shows no cloth as bright as the bed around the ball. A ball with
+     * a gap shows a strip of bed between them, however narrow; one touching shows only its own
+     * edge and the cushion's shadow. Judged from the picture alone, so it holds for any table and
+     * camera. Port of vision.py touches_cushion.
+     */
+    touchesCushion(frame, centre, radius, area) {
+      const c = centre, r = radius;
+      let best = null;
+      for (let k = 0; k < area.length; k++) {
+        const a = area[k], b = area[(k + 1) % area.length];
+        const len = hypot(b[0] - a[0], b[1] - a[1]);
+        const u = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        const t = (c[0] - a[0]) * u[0] + (c[1] - a[1]) * u[1];
+        if (t < 0 || t > len) continue;
+        const foot = [a[0] + u[0] * t, a[1] + u[1] * t];
+        const dist = hypot(foot[0] - c[0], foot[1] - c[1]);
+        if (!best || dist < best.dist) best = { dist, d: [(foot[0] - c[0]) / Math.max(dist, 1e-9), (foot[1] - c[1]) / Math.max(dist, 1e-9)] };
+      }
+      if (!best || best.dist - r > 2 * r) return false;
+      const { dist, d } = best;
+      const gray = new cv.Mat(), hsv = toHSV(frame);
+      cv.cvtColor(frame, gray, cv.COLOR_RGB2GRAY);
+      const G = gray.data, H = hsv.data, width = gray.cols, height = gray.rows;
+      const at = (x, y) => {
+        const xi = Math.round(x), yi = Math.round(y);
+        return xi >= 0 && yi >= 0 && xi < width && yi < height ? yi * width + xi : -1;
+      };
+      try {
+        // The bed's brightness around the ball, away from the cushion
+        const side = [-d[1], d[0]], samples = [];
+        for (const dir of [[-d[0], -d[1]], side, [-side[0], -side[1]]]) {
+          for (let s = 1.5 * r; s < 2.5 * r; s++) {
+            const i = at(c[0] + dir[0] * s, c[1] + dir[1] * s);
+            if (i >= 0) samples.push(G[i]);
+          }
+        }
+        if (!samples.length) return false;
+        const bed = median(samples);
+        let run = 0;
+        for (let s = r + 1.5; s <= dist + Math.min(3, 0.3 * r) + 0.01; s++) {
+          const i = at(c[0] + d[0] * s, c[1] + d[1] * s);
+          if (i < 0) break;
+          const hue = H[3 * i], sat = H[3 * i + 1];
+          const cloth = hue >= 35 && hue <= 85 && sat >= 40;
+          if (cloth && G[i] >= bed - SnookerVision.GAP_TOLERANCE) {
+            if (++run >= 2) return false;
+          } else run = 0;
+        }
+        return true;
+      } finally {
+        del(gray, hsv);
+      }
+    }
+
+    /**
+     * The playing area's corners in camera pixels (TL, TR, BR, BL): where the four cushion nose
+     * lines meet, found in the picture rather than assumed a fixed distance in from the green
+     * outline (that distance looks different on every table and from every camera).
+     *
+     * quad: the green outline's corners TL, TR, BR, BL in the main broadcast view (far cushion at
+     * the top). Each side is sampled along its length, looking inwards for the foot of the cushion:
+     *   far cushion   its face is towards the camera and in shadow: the nose is where that dark
+     *                 band gives way to the bed
+     *   near cushion  only its top shows: the nose is where that bright band drops to the bed
+     *   side cushions the shadow line along the foot of the cushion, the darkest point
+     * A straight line is fitted to each side's samples, ignoring strays (a ball, a hand, a pocket).
+     * One side with too few samples on a line is taken the usual cushion width in from the
+     * outline instead; null if more than one is. Port of vision.py find_noses.
+     */
+    findNoses(frame, quad, radiusAt) {
+      const gray = new cv.Mat(), blur = new cv.Mat();
+      cv.cvtColor(frame, gray, cv.COLOR_RGB2GRAY);
+      cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+      const data = blur.data, width = blur.cols, height = blur.rows;
+      del(gray, blur);
+      const c = quad.map(p => [p[0], p[1]]);
+      const centre = [(c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4, (c[0][1] + c[1][1] + c[2][1] + c[3][1]) / 4];
+      const [loR, hiR] = SnookerVision.NOSE_SEARCH;
+      const lines = [];
+      let missing = 0;
+      const estimated = [false, false, false, false];
+      for (let k = 0; k < 4; k++) {
+        const a = c[k], b = c[(k + 1) % 4];
+        const len = hypot(b[0] - a[0], b[1] - a[1]);
+        const d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        let n = [-d[1], d[0]];
+        if ((centre[0] - (a[0] + b[0]) / 2) * n[0] + (centre[1] - (a[1] + b[1]) / 2) * n[1] < 0) n = [-n[0], -n[1]];
+        const pts = [], radii = [];
+        for (let i = 0; i < 43; i++) {
+          const t = 0.08 + 0.84 * i / 42;
+          if ((k === 1 || k === 3) && Math.abs(t - 0.5) < 0.09) continue;   // the middle pocket
+          const p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+          const r = radiusAt(p[0], p[1]);
+          const length = Math.trunc(hiR * r);
+          const prof = [];
+          for (let step = 0; step < length; step++) {
+            const x = Math.round(p[0] + n[0] * step), y = Math.round(p[1] + n[1] * step);
+            if (x < 0 || y < 0 || x >= width || y >= height) break;
+            prof.push(data[y * width + x]);
+          }
+          if (prof.length < length) continue;
+          const lo = Math.trunc(loR * r);
+          let best = lo;
+          if (k === 0 || k === 2) {
+            // far: steepest rise; near: steepest fall
+            let bestG = k === 0 ? -Infinity : Infinity;
+            for (let s = lo; s < prof.length - 1; s++) {
+              const gr = prof[s + 1] - prof[s];
+              if (k === 0 ? gr > bestG : gr < bestG) { bestG = gr; best = s; }
+            }
+          } else {
+            let bestV = Infinity;
+            for (let s = lo; s < length - Math.trunc(r); s++) if (prof[s] < bestV) { bestV = prof[s]; best = s; }
+          }
+          pts.push([p[0] + n[0] * best, p[1] + n[1] * best]);
+          radii.push(r);
+        }
+        let line = pts.length >= 8 ? robustLine(pts, radii.map(r => r * SnookerVision.NOSE_INLIER), d) : null;
+        if (!line) {
+          // One side the picture doesn't show clearly (uneven light along it, a player in the way)
+          // is taken the usual cushion width in from the outline, so the other three are still
+          // used. Two or more missing: the outline isn't to be trusted either.
+          estimated[k] = true;
+          if (++missing > 1) return null;
+          const inset = SnookerVision.RAIL_OUTLINE_RADII, ra = radiusAt(a[0], a[1]), rb = radiusAt(b[0], b[1]);
+          const q0 = [a[0] + n[0] * inset * ra, a[1] + n[1] * inset * ra], q1 = [b[0] + n[0] * inset * rb, b[1] + n[1] * inset * rb];
+          const l = hypot(q1[0] - q0[0], q1[1] - q0[1]);
+          line = { p: [(q0[0] + q1[0]) / 2, (q0[1] + q1[1]) / 2], u: [(q1[0] - q0[0]) / l, (q1[1] - q0[1]) / l] };
+        }
+        lines.push(line);
+      }
+      if (missing) {
+        // The main camera is square on to the table: the far and near noses run the same way, the
+        // side ones mirror each other. An estimated side that doesn't (the outline bent by a player
+        // over it) is as wrong as that outline.
+        const k = estimated.indexOf(true), u = lines[k].u, o = lines[(k + 2) % 4].u;
+        const w = k % 2 ? [-o[0], o[1]] : o;
+        if (Math.abs(u[0] * w[0] + u[1] * w[1]) < Math.cos(SnookerVision.NOSE_MAX_TILT * Math.PI / 180)) return null;
+      }
+      const corners = [0, 1, 2, 3].map(i => intersectLines(lines[(i + 3) % 4], lines[i]));
+      return corners.some(p => !p) ? null : corners;
+    }
+
+    /**
+     * Where each pocket opening actually is on this frame, or null when a player covers it.
+     * The jaw is still on the cloth; the opening is a short dark run just outside it, always
+     * next to the light pocket leather. A dark mass with no leather nearby is not a hole.
+     * jaws: camera-view points. radiusAt(x, y): expected ball radius in pixels.
+     */
+    pocketOpenings(frame, jaws, radiusAt) {
+      const hsv = toHSV(frame);
+      const data = hsv.data, cols = hsv.cols, rows = hsv.rows;
+      const at = (x, y) => {
+        const i = (y * cols + x) * 3;
+        return [data[i], data[i + 1], data[i + 2]];
+      };
+      const centre = jaws.reduce((s, p) => [s[0] + p[0], s[1] + p[1]], [0, 0]).map(v => v / jaws.length);
+      const openings = jaws.map(jaw => {
+        const radius = Math.max(radiusAt(jaw[0], jaw[1]), 6);
+        let away = [jaw[0] - centre[0], jaw[1] - centre[1]];
+        const n = Math.hypot(away[0], away[1]);
+        if (n < 1) return null;
+        away = [away[0] / n, away[1] / n];
+        let run = null, hit = null;
+        for (let dist = 0; dist < 4.5 * radius; dist++) {
+          const x = Math.round(jaw[0] + away[0] * dist), y = Math.round(jaw[1] + away[1] * dist);
+          if (x < 1 || y < 1 || x >= cols - 1 || y >= rows - 1) break;
+          const [hue, sat, val] = at(x, y);
+          const cloth = hue >= 32 && hue <= 95 && sat >= 45;
+          const dark = val < 115 && !cloth && val < 170;
+          // The leather facing of a middle pocket is only a pixel or two past the gap
+          const leather = val >= 175 && sat <= 90 && (hue <= 40 || hue >= 160);
+          if (dark) {
+            if (run === null) run = dist;
+            if (dist - run >= 3 && run >= 0.4 * radius) {
+              hit = [jaw[0] + away[0] * (run + 0.4 * radius), jaw[1] + away[1] * (run + 0.4 * radius)];
+              break;
+            }
+          } else if (run !== null && leather && run >= 0.35 * radius) {
+            hit = [jaw[0] + away[0] * run, jaw[1] + away[1] * run];
+            break;
+          } else {
+            run = null;
+          }
+        }
+        if (hit && !leatherNear(at, cols, rows, hit, 1.3 * radius)) hit = null;
+        return hit;
+      });
+      hsv.delete();
+      return openings;
     }
 
     /**
@@ -373,6 +768,52 @@
     }
 
     /**
+     * Tracking-only uncertainty mask. Work at <=480 px wide: unlike occluderMask,
+     * this includes disconnected hands/cues and must not change findBalls output.
+     * Remove established balls before measuring connected non-cloth components.
+     * Returns a pixel lookup in ORIGINAL frame coordinates; owns no live cv.Mat.
+     */
+    trackingOccluderMask(frame, innerPoly, radiusAt, tracks) {
+      const scale = Math.min(1, 480 / frame.cols);
+      const small = new cv.Mat();
+      cv.resize(frame, small, new cv.Size(Math.round(frame.cols * scale), Math.round(frame.rows * scale)), 0, 0, cv.INTER_NEAREST);
+      const sx = small.cols / frame.cols, sy = small.rows / frame.rows;
+      const hsv = toHSV(small), raw = inRange3(hsv, GREEN_LO, GREEN_HI);
+      const play = fillPolyMask(small.rows, small.cols, innerPoly.map(([x, y]) => [x * sx, y * sy]));
+      const d = raw.data, p = play.data;
+      for (let i = 0; i < d.length; i++) d[i] = p[i] & (255 - d[i]);
+      let established = 0;
+      for (const t of tracks) {
+        if (!t.confirmed || t.uncertain) continue;
+        established++;
+        cv.circle(raw, new cv.Point(Math.round(t.pos[0] * sx), Math.round(t.pos[1] * sy)),
+                  Math.ceil(t.r * scale * 1.25), new cv.Scalar(0), -1);
+      }
+      const labels = new cv.Mat(), stats = new cv.Mat(), centres = new cv.Mat();
+      const n = cv.connectedComponentsWithStats(raw, labels, stats, centres);
+      const big = new Uint8Array(n), st = stats.data32S, c = centres.data64F;
+      for (let i = 1; i < n; i++) {
+        const r = radiusAt(c[2 * i] / sx, c[2 * i + 1] / sy) * scale;
+        // Before any tracks are established, touching reds still form multi-ball
+        // components. Once their discs can be removed, smaller clipped hands count.
+        const ballAreas = established ? 3 : 6;
+        big[i] = st[i * 5 + cv.CC_STAT_AREA] > ballAreas * Math.PI * r * r ? 255 : 0;
+      }
+      const L = labels.data32S;
+      for (let i = 0; i < d.length; i++) d[i] = big[L[i]];
+      const radius = Math.ceil(1.5 * scale * Math.max(...innerPoly.map(([x, y]) => radiusAt(x, y))));
+      const kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(2 * radius + 1, 2 * radius + 1));
+      const grown = new cv.Mat();
+      cv.dilate(raw, grown, kernel);
+      const data = Uint8Array.from(grown.data), rows = small.rows, cols = small.cols;
+      del(small, hsv, raw, play, labels, stats, centres, kernel, grown);
+      return (x, y) => {
+        const xx = Math.floor(x * sx), yy = Math.floor(y * sy);
+        return xx >= 0 && yy >= 0 && xx < cols && yy < rows && data[yy * cols + xx] !== 0;
+      };
+    }
+
+    /**
      * Second look for the green ball (faint edge: blur, small size, compression). It is either
      * clearly bluer than the cloth, or only a little bluer but greyer, depending on the broadcast.
      */
@@ -389,7 +830,15 @@
           d[j] = ((bluer || greyer) && hue <= 95 && sat >= 60 && val >= 45) ? 255 : 0;
         }
       }
-      hsv.delete();
+      // The middle of a candidate is as blue as the blue ball: it is that ball, its circle missed
+      const hueAt = (x, y, rr) => {
+        const vals = [];
+        for (let yy = Math.round(y - rr); yy <= Math.round(y + rr); yy++) for (let xx = Math.round(x - rr); xx <= Math.round(x + rr); xx++) {
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h || (xx - x) ** 2 + (yy - y) ** 2 > rr * rr) continue;
+          vals.push(hsv.data[3 * (yy * w + xx)]);
+        }
+        return vals.length ? median(vals) : 0;
+      };
       const play = fillPolyMask(h, w, innerPoly);
       andInPlace(raw, play);
       play.delete();
@@ -407,8 +856,10 @@
         if (r < 0.4 * rExp || r > 1.4 * rExp || area < 0.2 * Math.PI * rExp * rExp) continue;
         if (area / (Math.PI * r * r) < 0.45) continue;
         if (known.some(b => hypot(x - b[0], y - b[1]) < b[2])) continue;
+        if (hueAt(x, y, 0.5 * rExp) > clothHue + SnookerVision.GREEN_MAX_HUE_ABOVE_CLOTH) continue;
         if (!best || area > best[0]) best = [area, x, y, rExp];
       }
+      hsv.delete();
       return best ? best.slice(1) : null;
     }
 
@@ -417,14 +868,14 @@
      * bright-patch detection sits too high and too small. Looks for a ball-sized circle in the colour
      * difference from the surrounding cloth (upscaled first if the ball is small). Returns [x, y, r] or null.
      */
-    refineCircle(frame, x, y, rExp) {
+    refineCircle(frame, x, y, rExp, fitRadius = 14) {
       const h = frame.rows, w = frame.cols;
       const R = Math.trunc(2.5 * rExp) + 2;
       const x0 = Math.max(Math.trunc(x) - R, 0), y0 = Math.max(Math.trunc(y) - R, 0);
       const x1 = Math.min(Math.trunc(x) + R, w), y1 = Math.min(Math.trunc(y) + R, h);
       if (x1 - x0 < 8 || y1 - y0 < 8) return null;
       const view = frame.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0));
-      const k = Math.max(1, 14 / rExp);
+      const k = Math.max(1, fitRadius / rExp);
       let roi;
       if (k > 1) { roi = new cv.Mat(); cv.resize(view, roi, new cv.Size(0, 0), k, k, cv.INTER_CUBIC); }
       else roi = view.clone();
@@ -457,6 +908,13 @@
       circles.delete();
       if (!best || best[0] > 0.8 * rk) return null;
       return [best[1] / k + x0, best[2] / k + y0, best[3] / k];
+    }
+
+    /** A second, finer Hough grid for a native-resolution patch. The caller only uses
+     * this when native pixels add information, and fuses it with the first estimate. */
+    refineBallCentre(frame, x, y, r) {
+      const fit = this.refineCircle(frame, x, y, r, 28);
+      return fit && hypot(fit[0] - x, fit[1] - y) <= 0.3 * r ? fit : null;
     }
 
     /** True if the ball-sized disc at (x, y) is almost entirely bare cloth. */
@@ -509,7 +967,7 @@
       const labels = [], scores = [], reddish = [];
       feats.forEach((f, i) => {
         if (!f) { labels.push('unknown'); scores.push(0); return; }
-        const [hh, ss, vv] = f.hsv, [L, A] = f.lab;
+        const [hh, ss, vv] = f.hsv, [L, A, B] = f.lab;
         let label = 'unknown', score = 0;
         if (clothHue !== null && vv < 45 && ss > 230 && Math.abs(hh - clothHue) < 12) {
           label = 'cloth';                  // deep-green darkness: shadow between clustered balls
@@ -521,6 +979,12 @@
           // while a pink keeps a red tint however pale it gets.
           if (A < 126 || (A < 130 && ss < 12)) { label = 'white'; score = (130 - A) * 4 + (L - ss) / 10; }  // least red wins
           else { label = 'reddish'; reddish.push(i); }
+        } else if (L > 140 && ss < 160 && A < 122 && B < 188 && hh >= 25 && hh <= 50) {
+          // A cream cue ball under a green cast (cloth reflected in it, a tinted broadcast): far more
+          // saturated than a neutral white, but still yellow-green and with no red in it at all.
+          // The yellow ball is more orange and far more saturated; over-exposed it loses its orange
+          // (hue 30, a* 110) but stays strongly yellow (sat 167+, Lab b* 200+; this white: b* ~172).
+          label = 'white'; score = (130 - A) * 4 + (L - ss) / 10;
         } else if (ss < 60 && vv < 150) {
           label = 'cloth';                  // dark grey: no ball is grey (clothing, cue, shadowed hand)
         } else if (hh >= 95 && hh <= 130) {
@@ -592,7 +1056,7 @@
 
     static small(mask) {
       const m = new cv.Mat();
-      cv.resize(mask, m, new cv.Size(160, 90), 0, 0, cv.INTER_NEAREST);
+      cv.resize(mask, m, new cv.Size(TableLock.SMALL_W, TableLock.SMALL_H), 0, 0, cv.INTER_NEAREST);
       const out = Uint8Array.from(m.data, v => v > 0 ? 1 : 0);
       m.delete();
       return out;
@@ -602,13 +1066,49 @@
       // Use the corner quadrilateral as the table area: the outline in this frame may lack a hidden corner
       const fullMask = fillPolyMask(rows, cols, corners.map(([x, y]) => [Math.round(x), Math.round(y)]));
       if (this.views.length >= this.maxViews) del(this.views.shift().fullMask);
-      this.views.push({ corners, fullMask, small: TableLock.small(fullMask) });
+      const small = TableLock.small(fullMask);
+      this.views.push({ corners, fullMask, small, ring: TableLock.ring(small) });
       this.active = this.views.length - 1;
     }
 
     lockManual(corners, rows, cols) {
       this.reset();
       this._addView(corners.map(([x, y]) => [x, y]), rows, cols);
+    }
+
+    /** The thin band a little outside a view's table area (small-mask pixels): rail, not cloth. */
+    static ring(small) {
+      const W = TableLock.SMALL_W, H = TableLock.SMALL_H, out = new Uint8Array(small.length);
+      const within = (x, y, R) => {
+        for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx >= 0 && yy >= 0 && xx < W && yy < H && small[yy * W + xx]) return true;
+        }
+        return false;
+      };
+      // A little way out, so the cloth's own ragged edge doesn't fall in the band
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        if (!small[y * W + x] && !within(x, y, TableLock.RING_GAP) && within(x, y, TableLock.RING_GAP + TableLock.RING)) out[y * W + x] = 1;
+      }
+      return out;
+    }
+
+    /**
+     * Is this known view still what the camera shows? Judged from where the green is, not from
+     * the table's outline, which people around the table keep breaking: the table area must still
+     * be mostly cloth (players cover part of it), and the band just outside it must still be rail
+     * rather than cloth (in a close-up of the table, or from another camera, cloth runs across it).
+     */
+    _inPlace(view, green) {
+      let area = 0, cloth = 0, band = 0, bandCloth = 0;
+      for (let j = 0; j < green.length; j++) {
+        if (view.small[j]) { area++; cloth += green[j]; }
+        else if (view.ring[j]) { band++; bandCloth += green[j]; }
+      }
+      if (!area || !band) return false;
+      // How much cloth the band shows in this view normally (remembered from the first look)
+      if (view.bandRef === undefined) view.bandRef = bandCloth / band;
+      return cloth / area >= TableLock.MIN_CLOTH && bandCloth / band <= view.bandRef + TableLock.MAX_BAND_CLOTH;
     }
 
     static sortCorners(quad) {
@@ -629,8 +1129,19 @@
     }
 
     /** Feed one frame's detection. Returns true if the frame shows a known full-table view. */
-    observe(isTable, quad, tableMask, portrait) {
+    observe(isTable, quad, tableMask, portrait, green = null, rows = 0, cols = 0) {
+      const was = this.active;
       this.active = null;
+      // A known view still in place: no need for this frame's outline at all
+      if (green && this.views.length) {
+        const order = this.views.map((_, i) => i).sort((a, b) => (b === was) - (a === was));
+        for (const i of order) {
+          const v = this.views[i];
+          if (v.fullMask.rows === rows && v.fullMask.cols === cols && this._inPlace(v, green)) {
+            this.active = i; this._candidates = []; return true;
+          }
+        }
+      }
       if (!isTable || !tableMask) { this._candidates = []; return false; }
 
       const small = TableLock.small(tableMask);
@@ -660,6 +1171,35 @@
       return true;
     }
   }
+
+  TableLock.SMALL_W = 480; TableLock.SMALL_H = 270;
+  TableLock.RING_GAP = 1;          // small-mask pixels between the table area and the band
+  TableLock.RING = 2;              // band width in small-mask pixels
+  TableLock.MIN_CLOTH = 0.55;      // of the table area still showing cloth
+  TableLock.MAX_BAND_CLOTH = 0.25; // more of the band showing cloth than usual: not this view
+
+  // Where to look for each cushion's nose, in ball radii in from the green outline, and how far
+  // off the fitted line (radii) a sample may be and still count
+  SnookerVision.NOSE_SEARCH = [0.4, 4.0];
+  SnookerVision.NOSE_INLIER = 0.3;
+  // A side whose nose can't be found: the usual cushion width in from the outline (geometry's
+  // RAIL_OUTLINE, 35 mm), in ball radii (26.25 mm)
+  SnookerVision.RAIL_OUTLINE_RADII = 35 / 26.25;
+  // The green ball's hue above the cloth's: 10-25 in the test broadcasts, the blue ball's 39-48
+  SnookerVision.GREEN_MAX_HUE_ABOVE_CLOTH = 32;
+  // The second try at a cushion line: how far its direction may be off the outline's (degrees) and
+  // how many of the samples must agree. A player over a corner bends the outline and leaves a
+  // minority of samples on the wrong edge, tilted against it: 全台_1, 67% and 3.7 degrees.
+  SnookerVision.NOSE_MAX_TILT = 2.5;
+  SnookerVision.PAIR_AGREE = 0.7;
+  // Grey levels below the bed's brightness that still count as bed when looking for a gap between a
+  // ball and a cushion
+  SnookerVision.GAP_TOLERANCE = 4;
+  // An unrecognised circle whose centre is closer than this many radii to another ball is part of it
+  SnookerVision.DUPLICATE_GAP = 1.2;
+  // _recoverBlobs: a patch at least this far from the cloth (3 x Lab distance) and this solid
+  SnookerVision.BLOB_MIN_DIFF = 90;
+  SnookerVision.BLOB_MIN_FILL = 0.6;
 
   S.SnookerVision = SnookerVision;
   S.TableLock = TableLock;

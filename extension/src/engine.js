@@ -3,7 +3,7 @@
  * with a transferred RGBA buffer), runs the analyzer, and posts back a plain-data snapshot.
  *
  * Messages in  (from the parent page's content script):
- *   {type: 'frame', w, h, buf, t}   RGBA pixels of one video frame, t in seconds
+ *   {type: 'frame', w, h, buf, analysisWidth, t}   RGBA pixels of one video frame, t in seconds
  *   {type: 'select', x, y}          Alt+click in frame pixels
  *   {type: 'clear' | 'reset' | 'orientation'}
  * Messages out: {type: 'ready'} | {type: 'state', snap, w, h, ms, selected?} | {type: 'error', error}
@@ -11,7 +11,7 @@
 (function () {
   'use strict';
   const IN = 'snooker-in', OUT = 'snooker-out';
-  let analyzer = null, frameW = 0, frameH = 0;
+  let analyzer = null, frameW = 0, frameH = 0, lastMs = null;
 
   function post(msg) { window.parent.postMessage({ channel: OUT, msg }, '*'); }
 
@@ -24,7 +24,7 @@
   }
 
   function state(extra = {}) {
-    post(Object.assign({ type: 'state', snap: analyzer.snapshot(), w: frameW, h: frameH }, extra));
+    post(Object.assign({ type: 'state', snap: analyzer.snapshot(), w: frameW, h: frameH, ms: lastMs }, extra));
   }
 
   function handle(m) {
@@ -33,16 +33,22 @@
         const t0 = performance.now();
         const rgba = new cv.Mat(m.h, m.w, cv.CV_8UC4);
         rgba.data.set(new Uint8Array(m.buf));
-        const rgb = new cv.Mat();
-        cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
-        rgba.delete();
+        const full = new cv.Mat(), small = new cv.Mat();
         try {
-          analyzer.process(rgb, m.t);
+          cv.cvtColor(rgba, full, cv.COLOR_RGBA2RGB);
+          const width = Math.min(m.w, m.analysisWidth || 1280, 1280);
+          let frame = full;
+          if (width < m.w) {
+            cv.resize(full, small, new cv.Size(width, Math.round(m.h * width / m.w)), 0, 0, cv.INTER_AREA);
+            frame = small;
+          }
+          analyzer.process(frame, m.t, full);
+          frameW = frame.cols; frameH = frame.rows;
         } finally {
-          rgb.delete();
+          rgba.delete(); small.delete(); full.delete();
         }
-        frameW = m.w; frameH = m.h;
-        state({ ms: performance.now() - t0 });
+        lastMs = performance.now() - t0;
+        state();
         break;
       }
       case 'select': {

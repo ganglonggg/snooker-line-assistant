@@ -65,8 +65,10 @@ def render(image_name, click, portrait, out_name):
     # Detected table corners (green), pockets (magenta), detected balls with colour labels
     for c in corners:
         cv2.circle(out, pt(c), 10, (0, 255, 0), 3, cv2.LINE_AA)
-    for p in geo.pockets:
-        cv2.circle(out, pt(geo.ball_to_camera(p)), 14, (255, 0, 255), 2, cv2.LINE_AA)
+    for i in range(len(geo.pockets)):
+        j1, j2 = (geo.to_camera_view(j) for j in geo.pocket_jaws(i))
+        cv2.line(out, pt(j1), pt(j2), (255, 0, 255), 2, cv2.LINE_AA)            # pocket opening
+        cv2.circle(out, pt(geo.to_camera_view(geo.pocket_hole(i))), 5, (255, 0, 255), -1, cv2.LINE_AA)
     for x, y, r, colour in found:
         cv2.circle(out, pt((x, y)), int(r) + 3, (255, 0, 255), 1, cv2.LINE_AA)
         cv2.putText(out, colour, (int(x - r), int(y + r + 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
@@ -89,7 +91,7 @@ def render(image_name, click, portrait, out_name):
         cv2.line(out, pt(target), pt(plan["pocket"]), (0, 255, 255), 3, cv2.LINE_AA)  # pot line
         dashed_line(out, ghost, plan["cue_path"][1], (255, 255, 0), 3, dash=4, gap=8) # cue ball path
         cv2.circle(out, pt(ghost), 6, (255, 255, 255), 2, cv2.LINE_AA)
-        cv2.circle(out, pt(plan["pocket"]), 20, (0, 255, 255), 3, cv2.LINE_AA)
+        cv2.circle(out, pt(plan["aim_point"]), 5, (0, 255, 255), -1, cv2.LINE_AA)   # aiming point in the opening
         for b in plan["blockers"]:
             cv2.circle(out, pt(b), 28, (0, 0, 255), 4, cv2.LINE_AA)
         status = (f"BLOCKED by {len(plan['blockers'])} ball(s)" if plan["blocked"]
